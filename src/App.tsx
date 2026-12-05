@@ -49,8 +49,8 @@ export default function App() {
           浏览器内 CFG 编排 · 手写 TypeScript 区间闭包解析 · 共享推导森林（SPPF 风格）· 无外部解析服务
         </span>
         <span className="badge info" style={{ marginLeft: 'auto' }}>
-          规则 v{wb.draftVersion} ｜ 输入 v{wb.inputVersion} ｜ 运行 #
-          {wb.run.runId}（v{wb.run.runDraftVersion}/v{wb.run.runInputVersion}）
+          规则 v{wb.draftVersion} ｜ 文本 v{wb.inputVersion} ｜ 选区 v{wb.selectionRevision} ｜ 运行 #
+          {wb.run.runId}（v{wb.run.runDraftVersion}/v{wb.run.runTextRevision}）
         </span>
       </header>
 
@@ -79,6 +79,7 @@ export default function App() {
               extraction={wb.extraction}
               onPick={wb.selectProduction}
               liveEvents={liveEvents}
+              tokens={wb.tokens}
             />
           </div>
         </div>

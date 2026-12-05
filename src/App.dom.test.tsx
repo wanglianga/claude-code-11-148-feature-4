@@ -5,12 +5,15 @@ import { createRoot } from 'react-dom/client';
 import App from './App';
 
 function flush(ms = 0) {
-  return act(
-    () =>
-      new Promise((resolve) => {
-        setTimeout(resolve, ms);
-      }),
-  );
+  // 注意：不能把“没有 resolve 的 IndexedDB 请求”留在 React act 的尾巴里。
+  // 用同步 act 先冲掉 React 更新，再在 act 之外等待计时器；IndexedDB 读取在
+  // useWorkbench 中都有兜底超时与错误捕获，不会挂住渲染。
+  return act(async () => {
+    await Promise.resolve();
+    await new Promise((resolve) => {
+      setTimeout(resolve, ms);
+    });
+  });
 }
 
 async function settle() {
@@ -111,14 +114,15 @@ describe('工作台浏览器内交互', () => {
     });
     await settle();
     expect(text()).toContain('运行留档已保存');
-    const restoreBtn = [...el.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes('恢复'),
+    const restoreBtn = [...el.querySelectorAll('button')].find(
+      (b) => b.textContent?.trim() === '恢复',
     ) as HTMLButtonElement | undefined;
     expect(restoreBtn).toBeTruthy();
     await act(async () => {
       restoreBtn!.click();
     });
-    await settle();
+    // 恢复需要一次 IndexedDB 读 + 文本状态复位，留足微任务/计时器窗口
+    await flush(120);
     expect(text()).toContain('已恢复运行留档');
 
     await act(async () => {

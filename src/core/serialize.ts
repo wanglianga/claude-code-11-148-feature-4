@@ -5,7 +5,17 @@ import { ForestParser } from './parser';
 import { computeFiniteInfo, unrankTree, selectTreeByPath, type TreeExtraction } from './tree';
 
 export const PROJECT_FORMAT = 'grammar-forest-workbench/project';
-export const PROJECT_FORMAT_VERSION = 1;
+export const PROJECT_FORMAT_VERSION = 2;
+
+export interface EditHistoryDTO {
+  revision: number;
+  from?: number;
+  to?: number;
+  insert?: string;
+  kind: 'edit' | 'reset' | 'update';
+  summary: string;
+  at: string;
+}
 
 export interface ProjectFile {
   format: typeof PROJECT_FORMAT;
@@ -13,6 +23,10 @@ export interface ProjectFile {
   name: string;
   draft: string;
   input: string;
+  /** 文本编辑历史的当前稿：仅记录改动轨迹（标量半开范围 + 插入串），不缓存森林 */
+  editHistory: EditHistoryDTO[];
+  /** 当前文本修订 */
+  textRevision: number;
   exportedAt: string;
 }
 
@@ -48,13 +62,22 @@ export function safeParse(text: string): unknown {
   );
 }
 
-export function buildProjectFile(name: string, draft: string, input: string, nowIso: string): ProjectFile {
+export function buildProjectFile(
+  name: string,
+  draft: string,
+  input: string,
+  nowIso: string,
+  editHistory: EditHistoryDTO[] = [],
+  textRevision = 1,
+): ProjectFile {
   return {
     format: PROJECT_FORMAT,
     formatVersion: PROJECT_FORMAT_VERSION,
     name,
     draft,
     input,
+    editHistory: editHistory.map((h) => ({ ...h })),
+    textRevision,
     exportedAt: nowIso,
   };
 }
@@ -69,6 +92,7 @@ export function parseProjectFile(data: unknown): { ok: true; file: ProjectFile }
   if (typeof f.draft !== 'string' || typeof f.input !== 'string') {
     return { ok: false, error: '工程文件缺少 draft / input 文本字段' };
   }
+  const history = Array.isArray(f.editHistory) ? f.editHistory : [];
   return {
     ok: true,
     file: {
@@ -77,6 +101,8 @@ export function parseProjectFile(data: unknown): { ok: true; file: ProjectFile }
       name: typeof f.name === 'string' ? f.name : '导入的实验',
       draft: f.draft,
       input: f.input,
+      editHistory: history,
+      textRevision: typeof f.textRevision === 'number' ? f.textRevision : 1,
       exportedAt: typeof f.exportedAt === 'string' ? f.exportedAt : '',
     },
   };

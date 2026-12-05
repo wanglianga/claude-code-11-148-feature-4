@@ -7,12 +7,14 @@ import type {
   ForestSymbolNode,
   ForestTerminalNode,
   Grammar,
+  IncrementalStats,
   InputToken,
   ParseFailure,
   ParseStats,
   Production,
   StepEvent,
 } from './types';
+import { indexPreviousForest, packedKey, spanBoundary, symbolKey, terminalKey, type PreviousForestIndex } from './incremental';
 
 export interface CancelToken {
   cancelled: boolean;
@@ -23,6 +25,14 @@ export interface ParseOptions {
   maxFailures?: number;
   maxEvents?: number;
   cancel?: CancelToken;
+  /** 增量模式：解析完成后与旧森林按身份键比对，复用合法节点；缺省为全量重建 */
+  incremental?: boolean;
+  /** 旧版完整结果（复用来源） */
+  previous?: DerivationResult | null;
+  /** 规则指纹是否较上一版发生变化（变化则整座旧图表待建，不咨询缓存） */
+  grammarChanged?: boolean;
+  /** 本次运行绑定的文本修订号 */
+  textRevision?: number;
 }
 
 interface RHSMatch {
@@ -38,6 +48,10 @@ const TREE_COUNT_CAP = 1_000_000n;
  * 每个跨度上对同跨度符号与递归依赖反复求闭包，直到一轮不再新增任何备选；
  * 零长度跨度（空串/空推导环）在最前一波统一求不动点。
  * 输出有限的带环共享推导森林，环边显式标注，绝不递归展开。
+ *
+ * 增量模式：全串重建后在末尾按稳定身份键与旧森林比对，
+ * 只有字符 identity 未变、规则版本未变、依赖键链完整的节点才标记为复用；
+ * 跨越删除/插入边界、依赖零长闭包变化或依赖失效的节点一律新建，并计入失效访问。
  */
 export class ForestParser {
   private readonly grammar: Grammar;
@@ -62,6 +76,18 @@ export class ForestParser {
   private roundMemo = new Map<string, RHSMatch[]>();
   private predictSeen = new Set<string>();
 
+  // ---- 增量复用状态 ----
+  private readonly incremental: boolean;
+  private readonly grammarChanged: boolean;
+  private readonly textRevision: number;
+  private prevIndex: PreviousForestIndex | null = null;
+  private previous: DerivationResult | null = null;
+  private reuse: IncrementalStats;
+  private requestedIncremental = false;
+  private reusedKeySet = new Set<string>();
+  /** 记录哪些节点 id 曾写入 newKeyToId（便于按身份键回溯） */
+  private setKeyStore = new Set<number>();
+
   constructor(grammar: Grammar, tokens: InputToken[], opts: ParseOptions = {}) {
     this.grammar = grammar;
     this.tokens = tokens;
@@ -72,6 +98,35 @@ export class ForestParser {
       maxFailures: opts.maxFailures ?? 200,
       maxEvents: opts.maxEvents ?? 6000,
       cancel: this.cancel,
+      incremental: opts.incremental ?? false,
+      previous: opts.previous ?? null,
+      grammarChanged: opts.grammarChanged ?? false,
+      textRevision: opts.textRevision ?? 0,
+    };
+    this.grammarChanged = opts.grammarChanged === true;
+    this.textRevision = opts.textRevision ?? 0;
+    this.incremental =
+      opts.incremental === true && !!opts.previous && !this.grammarChanged;
+    this.requestedIncremental = opts.incremental === true && !!opts.previous;
+    // 复用统计在全新构造时清零：每次解析必须从零记录新建/复用/失效/常驻依赖
+    void 0;
+    if (this.incremental && opts.previous) {
+      this.previous = opts.previous;
+      this.prevIndex = indexPreviousForest(opts.previous);
+    }
+    this.reuse = {
+      mode: this.requestedIncremental ? 'incremental' : 'full',
+      grammarChanged: this.grammarChanged,
+      consultedCache: false,
+      createdSymbol: 0,
+      createdPacked: 0,
+      createdTerminal: 0,
+      reusedSymbol: 0,
+      reusedPacked: 0,
+      reusedTerminal: 0,
+      invalidatedVisits: 0,
+      residentDependencyEdges: 0,
+      reusedKeys: [],
     };
     this.stats = {
       budgetUsed: 0,
@@ -93,6 +148,10 @@ export class ForestParser {
 
     for (const tok of this.tokens) {
       this.internTerminal(tok);
+    }
+
+    if (this.incremental) {
+      this.seedFromPrevious();
     }
 
     outer: for (let len = 0; len <= this.n; len++) {
@@ -150,6 +209,8 @@ export class ForestParser {
     this.emit({ kind: 'done', message: accepted ? '整串接受，森林已构造' : '本轮计算结束' });
     yield* this.drain();
 
+    this.classifyReuse();
+
     return {
       status,
       nodes: this.nodes,
@@ -164,6 +225,7 @@ export class ForestParser {
       stats: this.stats,
       tokenCount: this.n,
       events: this.eventLog,
+      reuse: this.reuse,
     };
   }
 
@@ -195,6 +257,187 @@ export class ForestParser {
       }),
       rootId: this.symbolIntern.get(`${this.grammar.startSymbol}|0|${this.n}`) ?? null,
     };
+  }
+
+  // ---- 增量：从旧森林播种（先导入自足节点，再逐层导入依赖已就绪的备选） ----
+
+  /**
+   * 导入条件：符号的边界与内部字符身份必须仍匹配；备选的每个子节点都已作为
+   * 同身份键的新节点存在（自底向上逐层就绪）。依赖未就绪的项绝不强行复用，
+   * 最终未导入的项计入失效访问。文本长度相同不能作为复用理由。
+   */
+  private seedFromPrevious() {
+    if (!this.previous || !this.prevIndex) return;
+    this.reuse.consultedCache = true;
+    const prev = this.previous;
+    const idx = this.prevIndex;
+
+    // 终结符：字符身份与标量一致才可复用（身份不变即内容不变；此处仍显式核对）
+    for (const node of this.nodes) {
+      if (node.kind !== 'terminal') continue;
+      const old = idx.terminalsByIdentity.get(node.identity);
+      if (old && old.value === node.value) {
+        node.provenance = {
+          origin: 'reused',
+          key: node.key,
+          fromRevision: old.provenance?.fromRevision ?? this.textRevision,
+          // 边界按「当前文本」记录；字符身份未变即可复用，邻居变动不改变叶子身份
+          boundary: { ...node.provenance.boundary },
+          dependencies: [],
+          validated: true,
+        };
+        if (!this.reusedKeySet.has(node.key)) {
+          this.reusedKeySet.add(node.key);
+          this.reuse.reusedTerminal += 1;
+        }
+      }
+    }
+
+    const pending: { symbol: ForestSymbolNode; packed: ForestPackedNode[] }[] = [];
+    for (const node of prev.nodes) {
+      if (node.kind !== 'symbol') continue;
+      if (!idx.byKey.has(node.key)) continue;
+      const packedNodes: ForestPackedNode[] = [];
+      for (const pid of node.alternatives) {
+        const pp = prev.nodes[pid] as ForestPackedNode;
+        if (pp.children.every((cid) => {
+          const c = prev.nodes[cid];
+          return !!c && idx.byKey.has(c.key);
+        })) {
+          packedNodes.push(pp);
+        }
+      }
+      pending.push({ symbol: node, packed: packedNodes });
+    }
+
+    let progress = true;
+    let round = 0;
+    while (progress && round < 64) {
+      progress = false;
+      round += 1;
+      for (const entry of pending) {
+        const sym = entry.symbol;
+        const boundary = spanBoundary(this.tokens, sym.start, sym.end);
+        const inner = this.tokens.slice(sym.start, sym.end).map((t) => t.identity);
+        if (symbolKey(sym.symbol, boundary, inner) !== sym.key) continue;
+        const ownerId = this.internSymbol(sym.symbol, sym.start, sym.end);
+        const owner = this.nodes[ownerId] as ForestSymbolNode;
+        let changed = false;
+        for (const pp of entry.packed) {
+          const childIds = pp.children.map((cid) => {
+            const c = prev.nodes[cid] as ForestNode | undefined;
+            return c ? this.newKeyToId.get(c.key) : undefined;
+          });
+          if (childIds.some((x) => x === undefined)) continue;
+          const ids = childIds as number[];
+          const packedId = this.internPacked(ownerId, this.productionOf(pp.productionId), pp.split, ids);
+          const node = this.nodes[packedId] as ForestPackedNode;
+          if (!owner.alternatives.includes(packedId)) {
+            owner.alternatives.push(packedId);
+          }
+          if (node.provenance.origin !== 'reused') {
+            node.provenance = {
+              origin: 'reused',
+              key: node.key,
+              fromRevision: pp.provenance?.fromRevision ?? this.textRevision,
+              boundary: { ...owner.provenance.boundary },
+              dependencies: [...(pp.provenance?.dependencies ?? [])],
+              validated: true,
+            };
+            if (!this.reusedKeySet.has(node.key)) {
+              this.reusedKeySet.add(node.key);
+              this.reuse.reusedPacked += 1;
+            }
+            this.emit({
+              kind: 'reuse',
+              start: owner.start,
+              end: owner.end,
+              productionId: pp.productionId,
+              packedNodeId: packedId,
+              message: `播种复用备选 #${pp.productionId}（依赖资格已核：${node.key}）`,
+            });
+            changed = true;
+          }
+        }
+        if (changed && owner.provenance.origin !== 'reused' && owner.alternatives.length > 0) {
+          owner.provenance = {
+            origin: 'reused',
+            key: owner.key,
+            fromRevision: sym.provenance?.fromRevision ?? this.textRevision,
+            boundary: { ...owner.provenance.boundary },
+            dependencies: [],
+            validated: true,
+          };
+          if (!this.reusedKeySet.has(owner.key)) {
+            this.reusedKeySet.add(owner.key);
+            this.reuse.reusedSymbol += 1;
+          }
+          progress = true;
+        } else if (changed) {
+          progress = true;
+        }
+      }
+    }
+
+    // 未导入的旧备选：依赖未满足或边界身份已改 —— 计失效访问，传播不套用
+    for (const entry of pending) {
+      const ownerId = this.newKeyToId.get(entry.symbol.key);
+      const owner = ownerId !== undefined ? (this.nodes[ownerId] as ForestSymbolNode) : null;
+      const importedKeys = new Set(
+        owner ? owner.alternatives.map((pid) => (this.nodes[pid] as ForestPackedNode).key) : [],
+      );
+      let missing = 0;
+      for (const pp of entry.packed) {
+        const childKeys = pp.children.map((cid) => (prev.nodes[cid] as ForestNode | undefined)?.key ?? '');
+        const key = packedKey(entry.symbol.key, pp.productionId, childKeys);
+        if (!importedKeys.has(key)) missing += 1;
+      }
+      this.reuse.invalidatedVisits += missing;
+    }
+  }
+
+  /** 本版已物化的节点键 -> 节点 id（供播种时解析子依赖） */
+  private newKeyToId = new Map<string, number>();
+
+  private productionOf(id: string): Production {
+    const found = this.grammar.productions.find((p) => p.id === id);
+    if (found) return found;
+    // 兜底：规则身份未变时，导入备选总能找回对应规则；找回失败时保守新建
+    return { id, lhs: '', rhs: [], sourceLine: 0, sourceText: '', explicitId: true };
+  }
+
+  private classifyReuse() {
+    let edges = 0;
+    for (const node of this.nodes) {
+      if (node.kind === 'symbol') edges += node.alternatives.length;
+      else if (node.kind === 'packed') edges += node.children.length;
+    }
+    this.reuse.residentDependencyEdges = edges;
+
+    if (!this.incremental || !this.prevIndex) {
+      // 全量重建：旧缓存从未被咨询，绝不把维护工作说成“已复用”
+      this.reuse.consultedCache = false;
+      this.reuse.invalidatedVisits = 0;
+      this.reuse.reusedKeys = [];
+      this.reuse.reusedSymbol = 0;
+      this.reuse.reusedPacked = 0;
+      this.reuse.reusedTerminal = 0;
+    }
+    for (const node of this.nodes) {
+      const reused = node.provenance?.origin === 'reused';
+      if (node.kind === 'symbol') {
+        if (!reused) this.reuse.createdSymbol += 1;
+      } else if (node.kind === 'packed') {
+        if (!reused) this.reuse.createdPacked += 1;
+      } else if (!reused) {
+        this.reuse.createdTerminal += 1;
+      }
+    }
+    // 复用细化：直接复用（依赖链已核并导入）与因依赖失效而重建（较上一版同键存在但未导入）分开计
+    this.reuse.directReuse = this.reuse.reusedSymbol + this.reuse.reusedPacked + this.reuse.reusedTerminal;
+    this.reuse.invalidatedPropagated = this.prevIndex
+      ? [...this.prevIndex.byKey.keys()].filter((k) => !this.newKeyToId.has(k) && !this.reusedKeySet.has(k)).length
+      : 0;
   }
 
   // ---- 单跨度闭包 ----
@@ -286,6 +529,7 @@ export class ForestParser {
     if (cached) return cached;
 
     const item = prod.rhs[pos] as Production['rhs'][number];
+    const isLast = pos === prod.rhs.length - 1;
     const candidates: { nodeId: number; end: number }[] = [];
     if (item.kind === 't') {
       const tok = this.tokens[start];
@@ -297,7 +541,10 @@ export class ForestParser {
       if (map) {
         for (const nodeId of map) {
           const end = this.nodeEnd(nodeId);
-          if (end <= targetEnd) candidates.push({ nodeId, end });
+          if (end > targetEnd) continue;
+          // 末项必须恰好消费到 targetEnd，避免枚举所有中间终点再丢弃
+          if (isLast && end !== targetEnd) continue;
+          candidates.push({ nodeId, end });
         }
       }
     }
@@ -350,10 +597,13 @@ export class ForestParser {
   // ---- 节点驻留（interning）----
 
   private internSymbol(symbol: string, start: number, end: number): number {
-    const key = `${symbol}|${start}|${end}`;
-    const existing = this.symbolIntern.get(key);
+    const spanKey = `${symbol}|${start}|${end}`;
+    const existing = this.symbolIntern.get(spanKey);
     if (existing !== undefined) return existing;
     const id = this.nodes.length;
+    const boundary = spanBoundary(this.tokens, start, end);
+    const inner = this.tokens.slice(start, end).map((t) => t.identity);
+    const key = symbolKey(symbol, boundary, inner);
     const node: ForestSymbolNode = {
       kind: 'symbol',
       id,
@@ -361,9 +611,22 @@ export class ForestParser {
       start,
       end,
       alternatives: [],
+      key,
+      provenance: {
+        origin: 'created',
+        key,
+        fromRevision: this.textRevision,
+        boundary,
+        dependencies: [],
+        validated: true,
+      },
     };
     this.nodes.push(node);
-    this.symbolIntern.set(key, id);
+    if (!this.newKeyToId.has(key)) {
+      this.newKeyToId.set(key, id);
+      this.setKeyStore.add(id);
+    }
+    this.symbolIntern.set(spanKey, id);
     this.stats.symbolNodes += 1;
     let m = this.byStart.get(start);
     if (!m) {
@@ -380,6 +643,8 @@ export class ForestParser {
     const existing = this.terminalByToken.get(tok.index);
     if (existing !== undefined) return existing;
     const id = this.nodes.length;
+    const boundary = spanBoundary(this.tokens, tok.index, tok.index + 1);
+    const key = terminalKey(tok.identity);
     const node: ForestTerminalNode = {
       kind: 'terminal',
       id,
@@ -387,8 +652,22 @@ export class ForestParser {
       tokenIndex: tok.index,
       start: tok.index,
       end: tok.index + 1,
+      identity: tok.identity,
+      key,
+      provenance: {
+        origin: 'created',
+        key,
+        fromRevision: this.textRevision,
+        boundary,
+        dependencies: [],
+        validated: true,
+      },
     };
     this.nodes.push(node);
+    if (!this.newKeyToId.has(key)) {
+      this.newKeyToId.set(key, id);
+      this.setKeyStore.add(id);
+    }
     this.terminalByToken.set(tok.index, id);
     this.stats.terminalNodes += 1;
     return id;
@@ -400,12 +679,14 @@ export class ForestParser {
     split: number[],
     children: number[],
   ): number {
-    const key = `${ownerId}|${prod.id}|${split.join(',')}`;
-    const existing = this.packedIntern.get(key);
+    const spanKey = `${ownerId}|${prod.id}|${split.join(',')}`;
+    const existing = this.packedIntern.get(spanKey);
     if (existing !== undefined) return existing;
     const id = this.nodes.length;
     const cyclic = children.includes(ownerId);
     const owner = this.nodes[ownerId] as ForestSymbolNode;
+    const childKeys = children.map((cid) => this.nodes[cid]?.key ?? `?${cid}`);
+    const key = packedKey(owner.key, prod.id, childKeys);
     const node: ForestPackedNode = {
       kind: 'packed',
       id,
@@ -415,9 +696,18 @@ export class ForestParser {
       children,
       cyclic,
       zeroSpan: owner.start === owner.end,
+      key,
+      provenance: {
+        origin: 'created',
+        key,
+        fromRevision: this.textRevision,
+        boundary: { ...owner.provenance.boundary },
+        dependencies: childKeys,
+        validated: true,
+      },
     };
     this.nodes.push(node);
-    this.packedIntern.set(key, id);
+    this.packedIntern.set(spanKey, id);
     this.stats.packedNodes += 1;
     return id;
   }

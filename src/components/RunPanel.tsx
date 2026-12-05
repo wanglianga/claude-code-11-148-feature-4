@@ -1,28 +1,43 @@
 import type { Workbench } from '../state/useWorkbench';
+import type { DerivationResult } from '../core/types';
+import { diffForestEdges, proofSummary } from '../core/incremental';
+
+function reusedProof(result: DerivationResult): string {
+  const reused = result.nodes.filter((n) => n.provenance?.origin === 'reused').length;
+  if (reused === 0) return '';
+  const sample = result.nodes.find((n) => n.provenance?.origin === 'reused');
+  return `示例复用节点：${sample ? proofSummary(sample) : ''}（点击森林节点可展开边界身份与依赖资格）`;
+}
 
 export function RunPanel({ wb }: { wb: Workbench }) {
-  const { run, compiled, tokenize, stale } = wb;
+  const { run, compiled, tokenize, stale, textStale, draftStale } = wb;
   const running = run.status === 'running';
   const stepping = running && wb.stepping;
   const result = run.result;
   const events = run.liveSnapshot?.events ?? run.events;
   const failures = run.liveSnapshot?.failures ?? result?.failures ?? [];
   const stats = run.liveSnapshot?.stats ?? result?.stats;
+  const reuse = run.reuse ?? result?.reuse ?? null;
 
   const cannotStart = !compiled.eligible || !tokenize.ok;
+
+  // 当前森林 vs 上一版成功森林的新旧差异（按规范化边集合，而非节点 id）
+  const previous = wb.lastSuccessfulResult.current;
+  const diff = result && previous && result !== previous ? diffForestEdges(previous, result) : null;
 
   return (
     <div className="panel">
       <h2>
         解析运行
         <span className="tag">
-          运行 #{run.runId} · 绑定规则 v{run.runDraftVersion}/输入 v{run.runInputVersion}
+          运行 #{run.runId} · 绑定规则 v{run.runDraftVersion}/文本 v{run.runTextRevision} ·
+          {run.mode === 'incremental' ? '增量（复用旧图表）' : '全量重建'}
         </span>
       </h2>
 
       <div className="hrow">
         <button className="primary" disabled={cannotStart || running} onClick={wb.runFull}>
-          完整运行
+          {wb.continuous ? '立即解析' : '完整运行'}
         </button>
         <button disabled={cannotStart || running} onClick={wb.startStepping}>
           进入单步
@@ -41,17 +56,6 @@ export function RunPanel({ wb }: { wb: Workbench }) {
         </button>
       </div>
 
-      <div className="hrow" style={{ marginTop: 8 }}>
-        <span className="small muted">计算预算（0=不限）：</span>
-        <input
-          type="number"
-          min={0}
-          value={wb.budgetLimit}
-          onChange={(e) => wb.setBudgetLimit(Math.max(0, Number(e.target.value) || 0))}
-        />
-        <span className="small muted">预算尽仅标记“未完成”，绝不等于拒绝</span>
-      </div>
-
       {cannotStart && (
         <div className="diag error" style={{ marginTop: 8 }}>
           {!compiled.eligible
@@ -61,16 +65,30 @@ export function RunPanel({ wb }: { wb: Workbench }) {
       )}
 
       {stale && (
-        <div className="banner stale" style={{ marginTop: 8 }}>
-          当前森林已过期：规则或输入在本次运行之后被修改（当前 v{wb.draftVersion}/v
-          {wb.inputVersion}）。旧任务绑定的是其启动时的输入快照，不会回填到新文本；请重新运行。
+        <div className="banner stale" style={{ marginTop: 8 }} data-testid="stale-banner">
+          当前森林已过期：{draftStale ? '文法规则在本次运行之后被修改' : ''}
+          {draftStale && textStale ? '，且' : ''}
+          {textStale ? '输入文本在本次运行之后被修改' : ''}（当前规则 v{wb.draftVersion}/文本 v
+          {wb.inputVersion}；森林绑定 v{run.runDraftVersion}/v{run.runTextRevision}）。旧任务绑定其启动时的快照，不会回填到新文本；请重新解析。
+        </div>
+      )}
+
+      {run.status === 'running' && run.liveSnapshot && (
+        <div className="small muted" style={{ marginTop: 8 }}>
+          单步进行中：{run.liveSnapshot.nodes.length} 个节点已驻留；复用/失效结论在完整跑完后给出。
         </div>
       )}
 
       {result?.status === 'incomplete' && (
         <div className="banner incomplete" style={{ marginTop: 8 }}>
-          未完成：预算 {result.stats.budgetLimit} 用尽（实际 {result.stats.budgetUsed} 步）。
-          这只说明还有候选没算到，不能据此宣称输入被拒绝；已驻留的部分森林照常展示。
+          未完成（当前修订 v{run.runTextRevision}）：预算 {result.stats.budgetLimit} 用尽（实际{' '}
+          {result.stats.budgetUsed} 步）。这只说明还有候选没算到，不能据此宣称输入被拒绝；已驻留的部分森林照常展示。
+          {run.priorRunId !== null && (
+            <>
+              {' '}
+              上一版结果仍是运行 #{run.priorRunId} 的旧版森林，未与当前修订混合边。
+            </>
+          )}
         </div>
       )}
       {result?.status === 'cancelled' && (
@@ -99,9 +117,75 @@ export function RunPanel({ wb }: { wb: Workbench }) {
           <span>终结符节点 <b>{stats.terminalNodes}</b></span>
           <span>闭包轮次 <b>{stats.closureRounds}</b></span>
           <span>预测驻留 <b>{stats.predictEvents}</b></span>
-          <span>完成事件 <b>{stats.completeEvents}</b></span>
           <span>跨度尝试 <b>{stats.spanAttempts}</b></span>
           <span>预算用量 <b>{stats.budgetUsed}</b></span>
+        </div>
+      )}
+
+      {reuse && (
+        <div style={{ marginTop: 10 }} data-testid="reuse-stats">
+          <div className="small muted">
+            增量解析统计（
+            {reuse.mode === 'incremental' ? '增量模式' : '全量重建'}
+            {reuse.grammarChanged ? ' · 规则已改：整座旧图表待建' : ''}
+            {reuse.consultedCache ? ' · 已咨询旧缓存' : ' · 未咨询旧缓存'}
+            ）：
+          </div>
+          <div className="stat-grid" style={{ marginTop: 6 }}>
+            <span>
+              新建 符号/备选/终结{' '}
+              <b>
+                {reuse.createdSymbol}/{reuse.createdPacked}/{reuse.createdTerminal}
+              </b>
+            </span>
+            <span>
+              实际复用 符号/备选/终结{' '}
+              <b>
+                {reuse.reusedSymbol}/{reuse.reusedPacked}/{reuse.reusedTerminal}
+              </b>
+            </span>
+            <span>失效访问 <b>{reuse.invalidatedVisits}</b></span>
+            <span>常驻依赖边 <b>{reuse.residentDependencyEdges}</b></span>
+          </div>
+          {reuse.mode === 'full' && (
+            <div className="small muted" style={{ marginTop: 4 }}>
+              全量重建：未咨询旧缓存，因此复用计数为 0（不把维护工作隐藏，也不虚报为已复用）。
+            </div>
+          )}
+        </div>
+      )}
+
+      {diff && (
+        <div style={{ marginTop: 10 }} data-testid="forest-diff">
+          <div className="small muted">
+            新旧森林差异（规范化边集合，非节点 id）：共同 {diff.common} 条边 · 新增 {diff.added.length} ·
+            删除 {diff.removed.length}
+          </div>
+          <div className="scroll-box" style={{ marginTop: 4, maxHeight: 110 }}>
+            {diff.removed.slice(0, 30).map((e, i) => (
+              <div key={`r${i}`} className="ev failure">
+                <span className="k">−</span>
+                <span>
+                  {' '}
+                  {e.kind} {e.label}
+                </span>
+              </div>
+            ))}
+            {diff.added.slice(0, 30).map((e, i) => (
+              <div key={`a${i}`} className="ev complete">
+                <span className="k">+</span>
+                <span>
+                  {' '}
+                  {e.kind} {e.label}
+                </span>
+              </div>
+            ))}
+            {(diff.added.length > 30 || diff.removed.length > 30) && (
+              <div className="small muted" style={{ padding: 4 }}>
+                （展示前 30 条，各侧共 {diff.added.length + diff.removed.length} 条变化）
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -118,8 +202,14 @@ export function RunPanel({ wb }: { wb: Workbench }) {
         </div>
       )}
 
+      {result?.reuse && reusedProof(result) && (
+        <div className="small muted" style={{ marginTop: 6 }}>
+          {reusedProof(result)}
+        </div>
+      )}
+
       <div className="divider" />
-      <div className="small muted">实际状态生成（预测/闭包/完成/失败的真实驻留，非预置）</div>
+      <div className="small muted">实际状态生成（预测/闭包/完成/失败/复用 的真实驻留，非预置）</div>
       <div className="scroll-box" style={{ marginTop: 6 }}>
         <div className="event-log">
           {events.length === 0 && <div className="muted small" style={{ padding: 8 }}>暂无事件</div>}
@@ -127,7 +217,7 @@ export function RunPanel({ wb }: { wb: Workbench }) {
             <div key={ev.seq} className={`ev ${ev.kind}`}>
               <span className="k">{ev.kind}</span>
               <span>
-                {ev.start !== undefined && `[${ev.start},${ev.end})`}
+                {ev.start !== undefined && ` [${ev.start},${ev.end})`}
                 {ev.round !== undefined && ` 轮${ev.round}`}
                 {ev.productionId && ` #${ev.productionId}`}
                 {ev.kind === 'failure' && ev.failure ? ` — ${ev.failure.message}` : ''}

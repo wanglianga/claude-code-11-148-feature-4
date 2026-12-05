@@ -5,6 +5,7 @@ import { computeFiniteInfo, unrankTree, type FiniteInfo, type TreeExtraction } f
 import type {
   CompiledGrammar,
   DerivationResult,
+  IncrementalStats,
   InputToken,
   StepEvent,
 } from './types';
@@ -87,4 +88,25 @@ export function extractTree(
 ): TreeExtraction {
   if (result.rootId === null) throw new Error('无起始根节点，无法展开树');
   return unrankTree(result.rootId, result.nodes, rank, info, tokens);
+}
+
+/**
+ * 单步进行中的增量状态无法拿到最终复用结论，给出全量中性统计：
+ * 绝不把尚未咨询的旧缓存标成“已复用”。
+ */
+export function liveReuseStats(mode: 'incremental' | 'full', grammarChanged: boolean): IncrementalStats {
+  return {
+    mode,
+    grammarChanged,
+    consultedCache: false,
+    createdSymbol: 0,
+    createdPacked: 0,
+    createdTerminal: 0,
+    reusedSymbol: 0,
+    reusedPacked: 0,
+    reusedTerminal: 0,
+    invalidatedVisits: 0,
+    residentDependencyEdges: 0,
+    reusedKeys: [],
+  };
 }

@@ -32,9 +32,13 @@ export function IoPanel({ wb }: { wb: Workbench }) {
       wb.draft,
       wb.input,
       new Date().toISOString(),
+      wb.editLog,
+      wb.inputVersion,
     );
     download(`${wb.experimentName || 'grammar-project'}.json`, safeStringify(file));
-    setMsg('工程 JSON 已导出：仅含文法稿与输入，读回后森林会被重新计算，不携带旧森林。');
+    setMsg(
+      '工程 JSON 已导出：含文法稿、文本编辑历史的当前稿与当前输入；读回后森林全量重建，不携带内部缓存。',
+    );
   };
 
   const importProject = async (file: File) => {
@@ -48,7 +52,9 @@ export function IoPanel({ wb }: { wb: Workbench }) {
       wb.setDraft(parsed.file.draft);
       wb.setInput(parsed.file.input);
       wb.setExperimentName(parsed.file.name);
-      setMsg(`已导入工程 “${parsed.file.name}”，请重新运行以重算森林。`);
+      setMsg(
+        `已导入工程 “${parsed.file.name}”（含 ${parsed.file.editHistory.length} 条编辑历史），请重新运行以全量重建森林。`,
+      );
     } catch (e) {
       setMsg('导入失败：' + (e instanceof Error ? e.message : String(e)));
     }

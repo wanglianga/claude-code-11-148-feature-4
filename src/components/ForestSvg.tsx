@@ -1,8 +1,9 @@
 import { useMemo, useRef, useState } from 'react';
-import type { DerivationResult, ForestNode, StepEvent } from '../core/types';
+import type { DerivationResult, ForestNode, StepEvent, InputToken } from '../core/types';
 import { computeLayout } from '../core/layout';
 import type { Highlight } from '../state/useWorkbench';
 import type { TreeExtraction } from '../core/tree';
+import { boundaryOwnerText, proofSummary } from '../core/incremental';
 
 interface Props {
   nodes: ForestNode[];
@@ -13,6 +14,7 @@ interface Props {
   extraction: TreeExtraction | null;
   onPick: (productionId: string | null, nodeId: number | null) => void;
   liveEvents: StepEvent[];
+  tokens: InputToken[];
 }
 
 export function ForestSvg({
@@ -23,7 +25,9 @@ export function ForestSvg({
   highlight,
   extraction,
   onPick,
+  tokens,
 }: Props) {
+  const [inspecting, setInspecting] = useState<number | null>(null);
   const [scale, setScale] = useState(0.9);
   const [tx, setTx] = useState(20);
   const [ty, setTy] = useState(10);
@@ -134,6 +138,7 @@ export function ForestSvg({
             const node = nodes[p.id]!;
             const selected = highlight.nodeId === p.id;
             const inPath = pathNodeIds.has(p.id);
+            const reusedN = node.provenance?.origin === 'reused';
             if (p.kind === 'packed') {
               const w = p.width;
               const h = p.height;
@@ -148,7 +153,7 @@ export function ForestSvg({
                   }}
                 >
                   <rect
-                    className={`node-packed ${selected ? 'selected' : ''} ${inPath ? 'in-path' : ''}`}
+                    className={`node-packed ${selected ? 'selected' : ''} ${inPath ? 'in-path' : ''} ${reusedN ? 'reused' : ''}`}
                     width={w}
                     height={h}
                     rx={6}
@@ -175,6 +180,10 @@ export function ForestSvg({
                 onClick={(e) => {
                   e.stopPropagation();
                   clickNode(p.id);
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  setInspecting(p.id);
                 }}
               >
                 <rect
@@ -208,9 +217,53 @@ export function ForestSvg({
         </g>
       </svg>
       <div className="small muted" style={{ position: 'absolute', right: 10, bottom: 8, background: 'rgba(13,19,34,.7)', padding: '2px 8px', borderRadius: 6 }}>
-        滚轮缩放 · 拖拽平移 · 点击节点/备选联动规则与输入范围 ·
+        滚轮缩放 · 拖拽平移 · 单击联动规则 · 双击查看复用边界身份与依赖资格 ·
         <span style={{ color: 'var(--danger)' }}> 红色虚线</span> = 空推导环边（保留不展开）
       </div>
+      {inspecting !== null && nodes[inspecting] && (
+        <div className="node-inspector" data-testid="node-inspector">
+          {(() => {
+            const n = nodes[inspecting]!;
+            const reused = n.provenance?.origin === 'reused';
+            return (
+              <>
+                <div className="hrow">
+                  <b>
+                    {n.kind === 'symbol'
+                      ? `${n.symbol}[${n.start},${n.end})`
+                      : n.kind === 'packed'
+                        ? `备选 #${n.productionId}`
+                        : `终结 ${JSON.stringify(n.value)}`}
+                  </b>
+                  <span className={`badge ${reused ? 'ok' : 'info'}`}>
+                    {reused ? '复用节点' : '本版新建'}
+                  </span>
+                  <button onClick={() => setInspecting(null)} style={{ marginLeft: 'auto' }}>
+                    关闭
+                  </button>
+                </div>
+                <div className="small mono" style={{ marginTop: 4, wordBreak: 'break-all' }}>
+                  身份键 {n.key}
+                </div>
+                {n.kind === 'symbol' && (
+                  <div className="small muted" style={{ marginTop: 4 }}>
+                    边界身份：{boundaryOwnerText(n, tokens)}
+                  </div>
+                )}
+                <div className="small muted" style={{ marginTop: 4 }}>
+                  {proofSummary(n)}；产生它的依赖 {n.provenance?.dependencies.length ?? 0} 个
+                </div>
+                {n.provenance?.dependencies.length > 0 && (
+                  <div className="small mono" style={{ marginTop: 4, wordBreak: 'break-all' }}>
+                    依赖：{n.provenance.dependencies.slice(0, 8).join(' , ')}
+                    {n.provenance.dependencies.length > 8 ? ' …' : ''}
+                  </div>
+                )}
+              </>
+            );
+          })()}
+        </div>
+      )}
     </div>
   );
 }

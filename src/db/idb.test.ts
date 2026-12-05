@@ -59,6 +59,20 @@ describe('IndexedDB 实验与运行留档', () => {
         },
         tokenCount: 1,
         events: [],
+        reuse: {
+          mode: 'full',
+          grammarChanged: false,
+          consultedCache: false,
+          createdSymbol: 0,
+          createdPacked: 0,
+          createdTerminal: 0,
+          reusedSymbol: 0,
+          reusedPacked: 0,
+          reusedTerminal: 0,
+          invalidatedVisits: 0,
+          residentDependencyEdges: 0,
+          reusedKeys: [],
+        },
       },
     };
     await experimentsDB.saveRun(run);

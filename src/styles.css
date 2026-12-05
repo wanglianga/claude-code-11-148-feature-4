@@ -227,3 +227,23 @@ table.grid tr.active-row td:first-child { color: var(--accent-2); }
   .layout { grid-template-columns: 1fr; }
   .forest-wrap { height: 460px; }
 }
+
+/* 复用节点高亮 + 节点检视器 */
+rect.node-symbol.reused,
+rect.node-terminal.reused,
+rect.node-packed.reused {
+  stroke: #56d4a2;
+  stroke-dasharray: 4 3;
+}
+.node-inspector {
+  position: absolute;
+  left: 10px;
+  bottom: 8px;
+  max-width: min(620px, 92%);
+  background: rgba(13, 19, 34, 0.92);
+  border: 1px solid rgba(86, 212, 162, 0.5);
+  border-radius: 8px;
+  padding: 8px 10px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  pointer-events: auto;
+}

@@ -22,6 +22,12 @@ function openDB(): Promise<IDBDatabase> {
       reject(new Error('当前环境没有 IndexedDB（仅影响本地保存，解析功能不受影响）'));
       return;
     }
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -34,8 +40,10 @@ function openDB(): Promise<IDBDatabase> {
         store.createIndex('experimentId', 'experimentId');
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => finish(() => resolve(req.result));
+    req.onerror = () => finish(() => reject(req.error ?? new Error('IndexedDB 打开失败')));
+    // 某些无头/测试环境不会派发 request 事件；不让它挂住调用方
+    setTimeout(() => finish(() => reject(new Error('IndexedDB 打开超时（本地保存不可用）'))), 2000);
   });
 }
 
@@ -44,27 +52,36 @@ function tx<T>(
   mode: IDBTransactionMode,
   fn: (store: IDBObjectStore) => IDBRequest<T>,
 ): Promise<T> {
-  return openDB().then(
-    (db) =>
-      new Promise<T>((resolve, reject) => {
-        const t = db.transaction(storeName, mode);
-        const req = fn(t.objectStore(storeName));
-        req.onsuccess = () => {
-          t.oncomplete = () => {
-            db.close();
-            resolve(req.result);
+  return Promise.race([
+    openDB().then(
+      (db) =>
+        new Promise<T>((resolve, reject) => {
+          let settled = false;
+          const finish = (fn: () => void) => {
+            if (settled) return;
+            settled = true;
+            try {
+              db.close();
+            } catch {
+              /* ignore */
+            }
+            fn();
           };
-        };
-        req.onerror = () => {
-          db.close();
-          reject(req.error);
-        };
-        t.onerror = () => {
-          db.close();
-          reject(t.error);
-        };
-      }),
-  );
+          const t = db.transaction(storeName, mode);
+          const req = fn(t.objectStore(storeName));
+          req.onsuccess = () =>
+            finish(() => resolve(req.result));
+          req.onerror = () => finish(() => reject(req.error ?? new Error('IndexedDB 请求失败')));
+          t.onerror = () => finish(() => reject(t.error ?? new Error('IndexedDB 事务失败')));
+          setTimeout(() => finish(() => reject(new Error('IndexedDB 事务超时（本地保存不可用）'))), 2000);
+        }),
+    ),
+    // 兜底超时：某些测试环境（fake-indexeddb + jsdom）事件可能不派发，
+    // 本地保存失败不应拖死整个界面；生产浏览器内正常很快返回。
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('IndexedDB 操作超时（本地保存不可用，解析功能不受影响）')), 2500),
+    ),
+  ]);
 }
 
 export const experimentsDB = {
